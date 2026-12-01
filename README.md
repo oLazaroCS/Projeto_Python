@@ -1,34 +1,34 @@
-# Banco Digital Simples (FastAPI + JSON Local)
+# Banco Digital (Python Puro + JSON Local)
 
-Projeto enxuto e didático de um **Banco Digital em Python**, com código todo em **português**, comentado e salvando os dados localmente no arquivo `banco.json`.
-
----
-
-## 1. Arquivos do Projeto
-
-```text
-Projeto_Python/
-├── main.py          # API FastAPI com as 5 rotas essenciais e banco de dados local
-├── cli.py           # Menu interativo para usar o banco no terminal com input()
-├── test_api.py      # 3 testes diretos (depósito, PIX e bloqueio de PIN)
-├── banco.json       # Banco de dados local (criado automaticamente)
-└── requirements.txt # Dependências do projeto
-```
+Sistema bancário simples em **Python puro** (sem APIs e sem instalar bibliotecas externas), todo em português e salvando os dados no arquivo `banco.json`.
 
 ---
 
-## 2. Como Rodar na Apresentação (Terminal com `input`)
+## Como Rodar
 
 ```powershell
-python cli.py
+python banco.py
 ```
-
-Você pode deixar o arquivo `banco.json` aberto ao lado no editor enquanto usa o menu no terminal para mostrar os saldos e o histórico de PIX atualizando na hora!
 
 ---
 
-## 3. Como Rodar os Testes Automatizados
+## Contas Prontas para Apresentação
 
-```powershell
-python -m pytest -v -p no:cacheprovider
-```
+| Perfil | CPF / Login | Senha | PIN (PIX) | Conta | Saldo Inicial |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Alice Silva** | `11122233344` | `123456` | `4826` | `1001` | R$ 2.500,00 |
+| **Bruno Costa** | `99988877766` | `123456` | `9371` | `2002` | R$ 800,00 |
+| **Admin / Gestor (Oculto)** | `admin` | `admin123` | - | - | Painel Secreto |
+
+---
+
+## Roteiro Legal para Mostrar na Apresentação
+
+1. Entre na conta da Alice (`11122233344` / `123456`) e faça um **Depósito** e um **PIX** para a conta `2002` (PIN `4826`).
+2. Tente fazer outro PIX errando o PIN **3 vezes seguidas** para mostrar o **bloqueio automático da conta**.
+3. Saia da conta, clique em **1 - Entrar** e digite o login secreto do Gestor (`CPF: admin` / `Senha: admin123`).
+4. No **Painel Secreto do Gestor**, mostre:
+   - Listar contas (Alice aparecendo como `BLOQUEADA`)
+   - **Desbloquear a conta** da Alice
+   - **Alterar senha ou PIN** de um cliente
+   - **Resetar o `banco.json`** para o estado original
