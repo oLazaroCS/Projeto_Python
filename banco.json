@@ -8,7 +8,11 @@
       "pin_hash": "0a4e3e70597a358b9447fa8a647aadf5b76dde95c8e4ab02e5f8cee6caa1cd28",
       "tentativas_pin": 0,
       "bloqueada": false,
-      "saldo": "2500.00"
+      "saldo": "2500.00",
+      "limite_cheque": "1000.00",
+      "cheque_usado": "0.00",
+      "juros_cheque": "0.00",
+      "emprestimo_devido": "0.00"
     },
     {
       "numero_conta": "2002",
@@ -18,7 +22,11 @@
       "pin_hash": "c328dd603016def266f2f62f789181abc211b2d3a5c00177960f43805b64827f",
       "tentativas_pin": 0,
       "bloqueada": false,
-      "saldo": "800.00"
+      "saldo": "100.00",
+      "limite_cheque": "200.00",
+      "cheque_usado": "0.00",
+      "juros_cheque": "0.00",
+      "emprestimo_devido": "0.00"
     }
   ],
   "transacoes": []
