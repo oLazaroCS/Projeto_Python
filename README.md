@@ -1,52 +1,34 @@
-# Banco Digital API (Estrutura Simples e Direta)
+# Banco Digital Simples (FastAPI + JSON Local)
 
-Backend de Banco Digital construído com **FastAPI**, **Supabase (PostgreSQL + RLS + RPC Atômica)**, precisão monetária **`Decimal`** e PIN transacional com **Argon2id**.
+Projeto enxuto e didático de um **Banco Digital em Python**, com código todo em **português**, comentado e salvando os dados localmente no arquivo `banco.json`.
 
 ---
 
-## 1. Estrutura de Arquivos (100% na Raiz, Sem Subpastas)
+## 1. Arquivos do Projeto
 
 ```text
 Projeto_Python/
-├── main.py          # Todas as rotas FastAPI (/api/v1/...) e regras de negócio
-├── security.py      # Auth JWT, hash Argon2id do PIN, lockout e conexão Supabase
-├── schemas.py       # Schemas Pydantic com Decimal estrito (bloqueia float)
-├── schema.sql       # SQL do Supabase (NUMERIC(15,2), RLS e RPC atômica)
-├── cli.py           # Menu interativo para testar tudo no terminal com input()
-├── test_api.py      # Testes automatizados com Pytest
-├── requirements.txt
-└── .env.example
+├── main.py          # API FastAPI com as 5 rotas essenciais e banco de dados local
+├── cli.py           # Menu interativo para usar o banco no terminal com input()
+├── test_api.py      # 3 testes diretos (depósito, PIX e bloqueio de PIN)
+├── banco.json       # Banco de dados local (criado automaticamente)
+└── requirements.txt # Dependências do projeto
 ```
 
 ---
 
-## 2. Como Testar Tudo no Terminal (Com `input`)
-
-1. Instale as dependências:
-   ```powershell
-   pip install -r requirements.txt
-   ```
-2. Rode o menu interativo no terminal:
-   ```powershell
-   python cli.py
-   ```
-   - Você já começa com duas contas prontas para testar (**Alice** com PIN `4826` e **Bruno** com PIN `9371`) ou pode criar uma conta nova na opção `3`.
-
----
-
-## 3. Como Rodar os Testes Automatizados (`pytest`)
+## 2. Como Rodar na Apresentação (Terminal com `input`)
 
 ```powershell
-pytest -v
+python cli.py
 ```
+
+Você pode deixar o arquivo `banco.json` aberto ao lado no editor enquanto usa o menu no terminal para mostrar os saldos e o histórico de PIX atualizando na hora!
 
 ---
 
-## 4. Como Subir o Servidor HTTP / Swagger UI (`/docs`)
+## 3. Como Rodar os Testes Automatizados
 
-1. Rode o arquivo `schema.sql` no **SQL Editor** do seu projeto Supabase e preencha o `.env` (baseado no `.env.example`).
-2. Inicie o servidor FastAPI:
-   ```powershell
-   uvicorn main:app --reload
-   ```
-3. Acesse `http://localhost:8000/docs`.
+```powershell
+python -m pytest -v -p no:cacheprovider
+```

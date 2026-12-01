@@ -1,83 +1,54 @@
-from decimal import Decimal
 import pytest
 from fastapi.testclient import TestClient
+from main import app, criar_banco_inicial
 
-from cli import LocalSupabase, make_jwt
-from main import app
-from security import get_db
-
-
-@pytest.fixture()
-def db() -> LocalSupabase:
-    local_db = LocalSupabase()
-    app.dependency_overrides[get_db] = lambda: local_db
-    yield local_db
-    app.dependency_overrides.clear()
+cliente = TestClient(app)
 
 
-@pytest.fixture()
-def client(db: LocalSupabase) -> TestClient:
-    return TestClient(app)
+@pytest.fixture(autouse=True)
+def resetar_banco():
+    """Antes de cada teste, reseta o arquivo banco.json para os valores originais."""
+    criar_banco_inicial()
 
 
-def test_reject_float_for_money(client: TestClient, db: LocalSupabase):
-    headers = {"Authorization": f"Bearer {make_jwt(db.u1)}"}
-    res = client.post("/api/v1/transactions/deposit", headers=headers, json={"amount": 100.50, "idempotency_key": "k1"})
-    assert res.status_code == 422
+def test_deposito_e_extrato():
+    """Testa se um depósito de R$ 500,00 aumenta o saldo da Alice de 2500.00 para 3000.00."""
+    res = cliente.post("/depositar", json={"numero_conta": "1001", "valor": "500.00"})
+    assert res.status_code == 200
+    assert res.json()["novo_saldo"] == "3000.00"
 
 
-def test_idempotent_deposit_and_pix_transfer(client: TestClient, db: LocalSupabase):
-    headers = {"Authorization": f"Bearer {make_jwt(db.u1)}"}
-
-    # 1. Depósito idempotente (2500 + 500 = 3000)
-    r1 = client.post("/api/v1/transactions/deposit", headers=headers, json={"amount": "500.00", "idempotency_key": "dep-1"})
-    r2 = client.post("/api/v1/transactions/deposit", headers=headers, json={"amount": "500.00", "idempotency_key": "dep-1"})
-    assert r1.status_code == 201
-    assert r2.json()["idempotent_replay"] is True
-    assert Decimal(r2.json()["new_balance"]) == Decimal("3000.00")
-
-    # 2. Transferência PIX de 300.00 para Bruno (2002-2)
-    tx = client.post(
-        "/api/v1/transactions/transfer",
-        headers=headers,
-        json={"receiver_account_number": "2002-2", "amount": "300.00", "pin": "4826", "idempotency_key": "pix-1"},
+def test_transferencia_pix():
+    """Testa o envio de um PIX de R$ 300,00 da Alice (1001) para o Bruno (2002)."""
+    res = cliente.post(
+        "/pix",
+        json={
+            "conta_origem": "1001",
+            "conta_destino": "2002",
+            "valor": "300.00",
+            "pin": "4826",
+        },
     )
-    assert tx.status_code == 201
-    assert Decimal(tx.json()["new_balance"]) == Decimal("2700.00")
+    assert res.status_code == 200
+    assert res.json()["novo_saldo"] == "2200.00"
+
+    # Confirma que o Bruno recebeu os R$ 300,00 (800 + 300 = 1100.00)
+    conta_bruno = cliente.get("/contas/2002").json()
+    assert conta_bruno["saldo"] == "1100.00"
 
 
-def test_pin_brute_force_lockout(client: TestClient, db: LocalSupabase):
-    headers = {"Authorization": f"Bearer {make_jwt(db.u1)}"}
-    for i in range(2):
-        r = client.post(
-            "/api/v1/transactions/transfer",
-            headers=headers,
-            json={"receiver_account_number": "2002-2", "amount": "10.00", "pin": "0001", "idempotency_key": f"err-{i}"},
+def test_bloqueio_por_erro_de_pin():
+    """Testa se errar o PIN 3 vezes seguidas bloqueia a conta (Erro 423)."""
+    for _ in range(2):
+        r = cliente.post(
+            "/pix",
+            json={"conta_origem": "1001", "conta_destino": "2002", "valor": "50.00", "pin": "0000"},
         )
         assert r.status_code == 401
 
-    # 3ª falha bloqueia o PIN (HTTP 423 Locked)
-    r3 = client.post(
-        "/api/v1/transactions/transfer",
-        headers=headers,
-        json={"receiver_account_number": "2002-2", "amount": "10.00", "pin": "0001", "idempotency_key": "err-3"},
+    # Na 3ª tentativa errada, a conta é bloqueada
+    r3 = cliente.post(
+        "/pix",
+        json={"conta_origem": "1001", "conta_destino": "2002", "valor": "50.00", "pin": "0000"},
     )
     assert r3.status_code == 423
-
-
-def test_invest_and_loan_flow(client: TestClient, db: LocalSupabase):
-    headers = {"Authorization": f"Bearer {make_jwt(db.u1)}"}
-
-    inv = client.post(
-        "/api/v1/products/invest",
-        headers=headers,
-        json={"product_code": "CDB_100_CDI", "amount": "500.00", "pin": "4826", "idempotency_key": "inv-1"},
-    )
-    assert inv.status_code == 201
-
-    loan = client.post(
-        "/api/v1/loans/contract",
-        headers=headers,
-        json={"principal_amount": "1000.00", "installments_count": 10, "pin": "4826", "idempotency_key": "loan-1"},
-    )
-    assert loan.status_code == 201
