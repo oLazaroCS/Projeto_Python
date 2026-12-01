@@ -9,9 +9,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 PASTA_ATUAL = os.path.dirname(os.path.abspath(__file__))
 ARQUIVO_BANCO = os.path.join(PASTA_ATUAL, "banco.json")
 
-# Taxas de juros (10% = 0.10, fácil de conferir na apresentação)
-TAXA_JUROS_CHEQUE = Decimal("0.10")      # 10% cobrado APENAS sobre o valor usado do cheque especial
-TAXA_JUROS_EMPRESTIMO = Decimal("0.10")  # 10% de juros no empréstimo pessoal
+# Limite padrão máximo por empréstimo pessoal
 LIMITE_EMPRESTIMO_MAX = Decimal("5000.00")
 
 # Credenciais escondidas do Gestor / Admin (não aparecem no menu do cliente)
@@ -40,15 +38,25 @@ def formatar_dinheiro(valor):
     return numero.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
 
 
+def formatar_percentual(taxa):
+    """Formata uma taxa decimal (ex: 0.10 -> '10%', 0.055 -> '5.5%')."""
+    pct = (Decimal(str(taxa)) * Decimal("100")).normalize()
+    return f"{pct:f}%"
+
+
 def salvar_banco(dados):
-    """Salva as contas e transações no arquivo banco.json."""
+    """Salva as configurações, contas e transações no arquivo banco.json."""
     with open(ARQUIVO_BANCO, "w", encoding="utf-8") as arquivo:
         json.dump(dados, arquivo, indent=2, ensure_ascii=False)
 
 
 def resetar_banco():
-    """Recria o banco.json do zero com 2 contas prontas para demonstração."""
+    """Recria o banco.json do zero com taxas padrão (10%) e 2 contas prontas para demonstração."""
     dados_iniciais = {
+        "config": {
+            "taxa_juros_cheque": "0.10",      # 10% sobre o valor usado do cheque especial
+            "taxa_juros_emprestimo": "0.10",  # 10% sobre o empréstimo pessoal
+        },
         "contas": [
             {
                 "numero_conta": "1001",
@@ -72,7 +80,7 @@ def resetar_banco():
                 "pin_hash": gerar_hash("9371"),
                 "tentativas_pin": 0,
                 "bloqueada": False,
-                "saldo": "100.00",          # Exemplo pronto: saldo 100 + cheque especial 200 = 300
+                "saldo": "100.00",            # Exemplo pronto: saldo 100 + cheque especial 200 = 300
                 "limite_cheque": "200.00",
                 "cheque_usado": "0.00",
                 "juros_cheque": "0.00",
@@ -94,7 +102,10 @@ def carregar_banco():
             dados = json.load(arquivo)
             if "contas" not in dados or "transacoes" not in dados:
                 return resetar_banco()
-            # Garante compatibilidade caso exista um banco.json antigo sem os campos de crédito
+            # Garante compatibilidade com arquivos banco.json antigos
+            dados.setdefault("config", {})
+            dados["config"].setdefault("taxa_juros_cheque", "0.10")
+            dados["config"].setdefault("taxa_juros_emprestimo", "0.10")
             for conta in dados["contas"]:
                 conta.setdefault("limite_cheque", "200.00")
                 conta.setdefault("cheque_usado", "0.00")
@@ -136,9 +147,29 @@ def ler_valor_positivo(mensagem):
         return None
 
 
+def verificar_pin(dados, conta):
+    """Pede e valida o PIN de 4 números. Bloqueia a conta se errar 3 vezes seguidas."""
+    pin = input("Digite seu PIN de 4 números para confirmar: ").strip()
+    if conta["pin_hash"] != gerar_hash(pin):
+        conta["tentativas_pin"] += 1
+        if conta["tentativas_pin"] >= 3:
+            conta["bloqueada"] = True
+            salvar_banco(dados)
+            print("\n[BLOQUEADO] Você errou o PIN 3 vezes! Conta bloqueada por segurança.")
+        else:
+            restantes = 3 - conta["tentativas_pin"]
+            salvar_banco(dados)
+            print(f"\n[ERRO] PIN incorreto! Você ainda tem {restantes} tentativa(s).")
+        return False
+
+    # Acertou o PIN -> zera contador de erros
+    conta["tentativas_pin"] = 0
+    return True
+
+
 def aplicar_entrada_dinheiro(conta, valor):
     """
-    Quando entra dinheiro (depósito ou PIX recebido), quita automaticamente
+    Quando entra dinheiro (depósito, PIX recebido ou empréstimo), quita automaticamente
     primeiro os juros e o valor usado do Cheque Especial; o que sobrar vai para o saldo.
     """
     restante = valor
@@ -146,23 +177,19 @@ def aplicar_entrada_dinheiro(conta, valor):
     usado = Decimal(conta["cheque_usado"])
     total_abatido = Decimal("0.00")
 
-    # 1. Abate primeiro os juros do cheque especial
     if juros > Decimal("0.00") and restante > Decimal("0.00"):
         pago_juros = min(restante, juros)
         juros = formatar_dinheiro(juros - pago_juros)
         restante = formatar_dinheiro(restante - pago_juros)
         total_abatido = formatar_dinheiro(total_abatido + pago_juros)
 
-    # 2. Abate o valor principal usado do cheque especial
     if usado > Decimal("0.00") and restante > Decimal("0.00"):
         pago_usado = min(restante, usado)
         usado = formatar_dinheiro(usado - pago_usado)
         restante = formatar_dinheiro(restante - pago_usado)
         total_abatido = formatar_dinheiro(total_abatido + pago_usado)
 
-    # 3. O que sobrar entra no saldo normal da conta
     novo_saldo = formatar_dinheiro(Decimal(conta["saldo"]) + restante)
-
     conta["juros_cheque"] = str(juros)
     conta["cheque_usado"] = str(usado)
     conta["saldo"] = str(novo_saldo)
@@ -170,8 +197,58 @@ def aplicar_entrada_dinheiro(conta, valor):
     return total_abatido, novo_saldo
 
 
+def autorizar_saida_dinheiro(dados, conta, valor):
+    """
+    Função compartilhada entre SAQUE e PIX:
+    1. Verifica se Saldo + Cheque Especial cobre o valor.
+    2. Se precisar do Cheque Especial, calcula juros APENAS sobre o que faltou e pede confirmação.
+    3. Valida o PIN de 4 números.
+    4. Atualiza saldo, cheque_usado e juros_cheque na conta.
+    """
+    saldo_atual = Decimal(conta["saldo"])
+    limite_total = Decimal(conta["limite_cheque"])
+    cheque_ja_usado = Decimal(conta["cheque_usado"])
+    cheque_disponivel = formatar_dinheiro(max(Decimal("0.00"), limite_total - cheque_ja_usado))
+    total_disponivel = formatar_dinheiro(saldo_atual + cheque_disponivel)
+
+    if valor > total_disponivel:
+        print(f"\n[ERRO] Limite insuficiente! Seu total disponível (Saldo + Cheque Especial) é R$ {total_disponivel}.")
+        return False, Decimal("0.00"), Decimal("0.00")
+
+    taxa_cheque = Decimal(dados["config"]["taxa_juros_cheque"])
+    valor_do_cheque = Decimal("0.00")
+    juros_cobrados = Decimal("0.00")
+
+    if valor > saldo_atual:
+        valor_do_cheque = formatar_dinheiro(valor - saldo_atual)
+        # Juros cobrados APENAS sobre o valor usado do cheque especial
+        juros_cobrados = formatar_dinheiro(valor_do_cheque * taxa_cheque)
+
+        print("\n[AVISO DE CHEQUE ESPECIAL]")
+        print(f"  • Do seu saldo será usado                    : R$ {saldo_atual}")
+        print(f"  • Do Cheque Especial será usado              : R$ {valor_do_cheque}")
+        print(f"  • Juros ({formatar_percentual(taxa_cheque)} apenas nos R$ {valor_do_cheque}) : R$ {juros_cobrados}")
+        print(f"  • Nova dívida gerada nesta operação          : R$ {formatar_dinheiro(valor_do_cheque + juros_cobrados)}")
+
+        if input("\nDeseja continuar usando o Cheque Especial? (s/n): ").strip().lower() != "s":
+            print("\nOperação cancelada.")
+            return False, Decimal("0.00"), Decimal("0.00")
+
+    if not verificar_pin(dados, conta):
+        return False, Decimal("0.00"), Decimal("0.00")
+
+    if valor_do_cheque > Decimal("0.00"):
+        conta["saldo"] = "0.00"
+        conta["cheque_usado"] = str(formatar_dinheiro(cheque_ja_usado + valor_do_cheque))
+        conta["juros_cheque"] = str(formatar_dinheiro(Decimal(conta["juros_cheque"]) + juros_cobrados))
+    else:
+        conta["saldo"] = str(formatar_dinheiro(saldo_atual - valor))
+
+    return True, valor_do_cheque, juros_cobrados
+
+
 # =============================================================================
-# 2. FUNÇÕES DO CLIENTE (CRIAR CONTA, DEPOSITAR, PIX, EMPRÉSTIMO E EXTRATO)
+# 2. FUNÇÕES DO CLIENTE (CRIAR CONTA, DEPOSITAR, SACAR, PIX, EMPRÉSTIMO, EXTRATO)
 # =============================================================================
 def criar_conta():
     """Cadastra um novo cliente (já com R$ 200,00 de limite de cheque especial) no banco.json."""
@@ -197,7 +274,7 @@ def criar_conta():
         print("\n[ERRO] A senha precisa ter pelo menos 4 caracteres.")
         return
 
-    pin = input("Crie um PIN de 4 números para autorizar PIX (ex: 2580): ").strip()
+    pin = input("Crie um PIN de 4 números para autorizar saques e PIX (ex: 2580): ").strip()
     if len(pin) != 4 or not pin.isdigit():
         print("\n[ERRO] O PIN deve ter exatamente 4 números.")
         return
@@ -261,12 +338,57 @@ def depositar(numero_conta):
     print(f"     Novo saldo em conta: R$ {novo_saldo}")
 
 
+def sacar(numero_conta):
+    """Saca dinheiro da conta (exige PIN e pode usar o Cheque Especial se o saldo não bastar)."""
+    print("\n--- SACAR DINHEIRO ---")
+    dados = carregar_banco()
+    conta = buscar_por_numero(dados, numero_conta)
+    if not conta:
+        print("\n[ERRO] Conta não encontrada.")
+        return
+
+    if conta["bloqueada"]:
+        print("\n[BLOQUEADO] Sua conta está bloqueada por erro de PIN. Procure o Gestor!")
+        return
+
+    saldo_atual = Decimal(conta["saldo"])
+    cheque_disp = formatar_dinheiro(max(Decimal("0.00"), Decimal(conta["limite_cheque"]) - Decimal(conta["cheque_usado"])))
+    print(f"Saldo: R$ {saldo_atual} | Cheque Especial disponível: R$ {cheque_disp} | Total: R$ {formatar_dinheiro(saldo_atual + cheque_disp)}")
+
+    valor = ler_valor_positivo("\nValor do saque (ex: 100.00): ")
+    if not valor:
+        return
+
+    ok, valor_cheque, juros = autorizar_saida_dinheiro(dados, conta, valor)
+    if not ok:
+        return
+
+    detalhe = (
+        f"Saque usando R$ {valor_cheque} do cheque especial (+ R$ {juros} juros)"
+        if valor_cheque > Decimal("0.00")
+        else "Saque em dinheiro"
+    )
+    dados["transacoes"].append(
+        {
+            "data": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+            "tipo": "SAQUE",
+            "origem": numero_conta,
+            "destino": "CAIXA",
+            "valor": str(valor),
+            "detalhe": detalhe,
+        }
+    )
+    salvar_banco(dados)
+
+    print(f"\n[OK] Saque de R$ {valor} realizado! Retire seu dinheiro no caixa.")
+    print(f"     Saldo atual: R$ {conta['saldo']}")
+    if valor_cheque > Decimal("0.00"):
+        divida_total = formatar_dinheiro(Decimal(conta["cheque_usado"]) + Decimal(conta["juros_cheque"]))
+        print(f"     Dívida total do Cheque Especial: R$ {divida_total}")
+
+
 def enviar_pix(numero_origem):
-    """
-    Envia PIX para outra conta.
-    Se o saldo não for suficiente, usa o Cheque Especial e cobra juros
-    APENAS em cima da parte usada do Cheque Especial!
-    """
+    """Envia PIX para outra conta usando saldo + cheque especial (se necessário)."""
     print("\n--- ENVIAR PIX ---")
     dados = carregar_banco()
     origem = buscar_por_numero(dados, numero_origem)
@@ -279,12 +401,8 @@ def enviar_pix(numero_origem):
         return
 
     saldo_atual = Decimal(origem["saldo"])
-    limite_total = Decimal(origem["limite_cheque"])
-    cheque_ja_usado = Decimal(origem["cheque_usado"])
-    cheque_disponivel = formatar_dinheiro(max(Decimal("0.00"), limite_total - cheque_ja_usado))
-    total_disponivel = formatar_dinheiro(saldo_atual + cheque_disponivel)
-
-    print(f"Saldo: R$ {saldo_atual} | Cheque Especial disponível: R$ {cheque_disponivel} | Total: R$ {total_disponivel}")
+    cheque_disp = formatar_dinheiro(max(Decimal("0.00"), Decimal(origem["limite_cheque"]) - Decimal(origem["cheque_usado"])))
+    print(f"Saldo: R$ {saldo_atual} | Cheque Especial disponível: R$ {cheque_disp} | Total: R$ {formatar_dinheiro(saldo_atual + cheque_disp)}")
 
     numero_destino = input("\nNúmero da conta de destino (ex: 1001): ").strip()
     if numero_destino == numero_origem:
@@ -300,60 +418,18 @@ def enviar_pix(numero_origem):
     if not valor:
         return
 
-    if valor > total_disponivel:
-        print(f"\n[ERRO] Limite insuficiente! Seu total disponível (Saldo + Cheque Especial) é R$ {total_disponivel}.")
+    ok, valor_cheque, juros = autorizar_saida_dinheiro(dados, origem, valor)
+    if not ok:
         return
-
-    # Calcula quanto vai sair do saldo e quanto precisará usar do Cheque Especial
-    valor_do_cheque = Decimal("0.00")
-    juros_cobrados = Decimal("0.00")
-
-    if valor > saldo_atual:
-        valor_do_cheque = formatar_dinheiro(valor - saldo_atual)
-        # Juros cobrados APENAS em cima do valor usado do cheque especial
-        juros_cobrados = formatar_dinheiro(valor_do_cheque * TAXA_JUROS_CHEQUE)
-
-        print("\n[AVISO DE CHEQUE ESPECIAL]")
-        print(f"  • Do seu saldo será usado         : R$ {saldo_atual}")
-        print(f"  • Do Cheque Especial será usado   : R$ {valor_do_cheque}")
-        print(f"  • Juros (10% apenas nos R$ {valor_do_cheque}): R$ {juros_cobrados}")
-        print(f"  • Nova dívida gerada nesta operação: R$ {formatar_dinheiro(valor_do_cheque + juros_cobrados)}")
-
-        confirmar = input("\nDeseja continuar usando o Cheque Especial? (s/n): ").strip().lower()
-        if confirmar != "s":
-            print("\nPIX cancelado.")
-            return
-
-    # Validação de segurança do PIN (bloqueia na 3ª tentativa errada)
-    pin = input("Digite seu PIN de 4 números para confirmar: ").strip()
-    if origem["pin_hash"] != gerar_hash(pin):
-        origem["tentativas_pin"] += 1
-        if origem["tentativas_pin"] >= 3:
-            origem["bloqueada"] = True
-            salvar_banco(dados)
-            print("\n[BLOQUEADO] Você errou o PIN 3 vezes! Conta bloqueada por segurança.")
-        else:
-            restantes = 3 - origem["tentativas_pin"]
-            salvar_banco(dados)
-            print(f"\n[ERRO] PIN incorreto! Você ainda tem {restantes} tentativa(s).")
-        return
-
-    # Acertou o PIN -> zera contador de erros
-    origem["tentativas_pin"] = 0
-
-    # Atualiza saldo e cheque especial da conta de origem
-    if valor_do_cheque > Decimal("0.00"):
-        origem["saldo"] = "0.00"
-        origem["cheque_usado"] = str(formatar_dinheiro(cheque_ja_usado + valor_do_cheque))
-        origem["juros_cheque"] = str(formatar_dinheiro(Decimal(origem["juros_cheque"]) + juros_cobrados))
-        detalhe_tx = f"Usou R$ {valor_do_cheque} do cheque especial (+ R$ {juros_cobrados} juros)"
-    else:
-        origem["saldo"] = str(formatar_dinheiro(saldo_atual - valor))
-        detalhe_tx = "PIX usando apenas saldo"
 
     # Credita na conta de destino (também abatendo cheque especial se destino estiver devendo)
     aplicar_entrada_dinheiro(destino, valor)
 
+    detalhe_tx = (
+        f"Usou R$ {valor_cheque} do cheque especial (+ R$ {juros} juros)"
+        if valor_cheque > Decimal("0.00")
+        else "PIX usando apenas saldo"
+    )
     dados["transacoes"].append(
         {
             "data": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
@@ -368,25 +444,27 @@ def enviar_pix(numero_origem):
 
     print(f"\n[OK] PIX de R$ {valor} enviado para {destino['nome']}!")
     print(f"     Saldo atual: R$ {origem['saldo']}")
-    if valor_do_cheque > Decimal("0.00"):
+    if valor_cheque > Decimal("0.00"):
         divida_total = formatar_dinheiro(Decimal(origem["cheque_usado"]) + Decimal(origem["juros_cheque"]))
         print(f"     Dívida total do Cheque Especial: R$ {divida_total} (Usado: R$ {origem['cheque_usado']} + Juros: R$ {origem['juros_cheque']})")
 
 
 def menu_emprestimo(numero_conta):
-    """Permite ao cliente pegar um empréstimo pessoal ou pagar a dívida do empréstimo."""
+    """Permite ao cliente pegar um empréstimo pessoal (usando a taxa definida pelo Gestor) ou pagar a dívida."""
     dados = carregar_banco()
     conta = buscar_por_numero(dados, numero_conta)
     if not conta:
         return
 
+    taxa_empr = Decimal(dados["config"]["taxa_juros_emprestimo"])
+    taxa_cheque = Decimal(dados["config"]["taxa_juros_cheque"])
     divida_cheque = formatar_dinheiro(Decimal(conta["cheque_usado"]) + Decimal(conta["juros_cheque"]))
     emprestimo_devido = Decimal(conta["emprestimo_devido"])
 
     print("\n--- CRÉDITO E EMPRÉSTIMO ---")
-    print(f"  Cheque Especial: Limite R$ {conta['limite_cheque']} | Usado: R$ {conta['cheque_usado']} | Juros: R$ {conta['juros_cheque']} (Total: R$ {divida_cheque})")
-    print(f"  Empréstimo Pessoal em aberto: R$ {emprestimo_devido}")
-    print("\n  1 - Solicitar Empréstimo Pessoal (10% de juros)")
+    print(f"  Cheque Especial ({formatar_percentual(taxa_cheque)} juros): Limite R$ {conta['limite_cheque']} | Dívida: R$ {divida_cheque}")
+    print(f"  Empréstimo Pessoal ({formatar_percentual(taxa_empr)} juros): Em aberto R$ {emprestimo_devido}")
+    print(f"\n  1 - Solicitar Empréstimo Pessoal ({formatar_percentual(taxa_empr)} de juros)")
     print("  2 - Pagar Empréstimo Pessoal usando o saldo")
     print("  0 - Voltar")
 
@@ -404,15 +482,14 @@ def menu_emprestimo(numero_conta):
             print(f"\n[ERRO] O valor máximo por empréstimo é R$ {LIMITE_EMPRESTIMO_MAX}.")
             return
 
-        juros = formatar_dinheiro(valor * TAXA_JUROS_EMPRESTIMO)
+        juros = formatar_dinheiro(valor * taxa_empr)
         total_a_pagar = formatar_dinheiro(valor + juros)
 
-        print(f"\nResumo: Você recebe R$ {valor} agora e paga R$ {total_a_pagar} (juros de R$ {juros}).")
+        print(f"\nResumo: Você recebe R$ {valor} agora e paga R$ {total_a_pagar} (juros de {formatar_percentual(taxa_empr)} = R$ {juros}).")
         if input("Confirmar contratação? (s/n): ").strip().lower() != "s":
             print("\nEmpréstimo cancelado.")
             return
 
-        # Credita o empréstimo na conta e registra a dívida
         aplicar_entrada_dinheiro(conta, valor)
         conta["emprestimo_devido"] = str(formatar_dinheiro(emprestimo_devido + total_a_pagar))
         dados["transacoes"].append(
@@ -422,7 +499,7 @@ def menu_emprestimo(numero_conta):
                 "origem": "BANCO",
                 "destino": numero_conta,
                 "valor": str(valor),
-                "detalhe": f"Total a pagar com juros: R$ {total_a_pagar}",
+                "detalhe": f"Total a pagar ({formatar_percentual(taxa_empr)} juros): R$ {total_a_pagar}",
             }
         )
         salvar_banco(dados)
@@ -474,10 +551,10 @@ def ver_extrato(numero_conta):
     divida_cheque = formatar_dinheiro(Decimal(conta["cheque_usado"]) + Decimal(conta["juros_cheque"]))
 
     print(f"\n--- EXTRATO DE {conta['nome'].upper()} (CONTA {numero_conta}) ---")
-    print(f"Saldo atual        : R$ {conta['saldo']}")
-    print(f"Cheque Especial    : Limite R$ {conta['limite_cheque']} | Dívida: R$ {divida_cheque} (Usado R$ {conta['cheque_usado']} + Juros R$ {conta['juros_cheque']})")
+    print(f"Saldo atual         : R$ {conta['saldo']}")
+    print(f"Cheque Especial     : Limite R$ {conta['limite_cheque']} | Dívida: R$ {divida_cheque} (Usado R$ {conta['cheque_usado']} + Juros R$ {conta['juros_cheque']})")
     print(f"Empréstimo em aberto: R$ {conta['emprestimo_devido']}")
-    print("-" * 74)
+    print("-" * 76)
 
     encontrou = False
     for t in dados["transacoes"]:
@@ -489,7 +566,7 @@ def ver_extrato(numero_conta):
 
     if not encontrou:
         print("Nenhuma movimentação registrada ainda.")
-    print("-" * 74)
+    print("-" * 76)
 
 
 def menu_cliente(numero_conta):
@@ -505,16 +582,17 @@ def menu_cliente(numero_conta):
         cheque_disp = formatar_dinheiro(max(Decimal("0.00"), Decimal(conta["limite_cheque"]) - Decimal(conta["cheque_usado"])))
         divida_cheque = formatar_dinheiro(Decimal(conta["cheque_usado"]) + Decimal(conta["juros_cheque"]))
 
-        print("\n" + "=" * 64)
+        print("\n" + "=" * 66)
         print(f"  Olá, {conta['nome']} | Conta: {conta['numero_conta']} | Status: {status}")
         print(f"  Saldo: R$ {conta['saldo']} | Cheque Especial Disp.: R$ {cheque_disp}")
         if divida_cheque > Decimal("0.00") or Decimal(conta["emprestimo_devido"]) > Decimal("0.00"):
             print(f"  Dívidas -> Cheque Especial: R$ {divida_cheque} | Empréstimo: R$ {conta['emprestimo_devido']}")
-        print("=" * 64)
+        print("=" * 66)
         print("  1 - Depositar Dinheiro")
-        print("  2 - Enviar PIX (usa saldo + cheque especial se precisar)")
-        print("  3 - Ver Extrato")
-        print("  4 - Crédito e Empréstimo Pessoal")
+        print("  2 - Sacar Dinheiro")
+        print("  3 - Enviar PIX (usa saldo + cheque especial se precisar)")
+        print("  4 - Ver Extrato")
+        print("  5 - Crédito e Empréstimo Pessoal")
         print("  0 - Sair da Conta (Logout)")
 
         opcao = input("\nEscolha uma opção: ").strip()
@@ -522,10 +600,12 @@ def menu_cliente(numero_conta):
         if opcao == "1":
             depositar(numero_conta)
         elif opcao == "2":
-            enviar_pix(numero_conta)
+            sacar(numero_conta)
         elif opcao == "3":
-            ver_extrato(numero_conta)
+            enviar_pix(numero_conta)
         elif opcao == "4":
+            ver_extrato(numero_conta)
+        elif opcao == "5":
             menu_emprestimo(numero_conta)
         elif opcao == "0":
             print("\nVocê saiu da sua conta.")
@@ -538,8 +618,12 @@ def menu_cliente(numero_conta):
 # 3. FUNÇÕES ESCONDIDAS DO ADMIN / GESTOR
 # =============================================================================
 def admin_listar_contas():
-    """Mostra todas as contas cadastradas, saldos, dívidas e status."""
+    """Mostra as taxas atuais do banco e todas as contas cadastradas."""
     dados = carregar_banco()
+    cfg = dados["config"]
+    print("\n--- CONFIGURAÇÕES DE JUROS DO BANCO ---")
+    print(f"  Taxa Cheque Especial : {formatar_percentual(cfg['taxa_juros_cheque'])}")
+    print(f"  Taxa Empréstimo      : {formatar_percentual(cfg['taxa_juros_emprestimo'])}")
     print("\n--- TODAS AS CONTAS DO SISTEMA ---")
     for c in dados["contas"]:
         status = "BLOQUEADA" if c["bloqueada"] else "ATIVA"
@@ -625,6 +709,54 @@ def admin_alterar_limite():
     print(f"\n[OK] Limite de Cheque Especial de {conta['nome']} atualizado para R$ {novo_limite}!")
 
 
+def admin_alterar_juros():
+    """Permite ao gestor alterar a taxa de juros do Cheque Especial e do Empréstimo no banco.json."""
+    dados = carregar_banco()
+    cfg = dados["config"]
+
+    print("\n--- ALTERAR TAXAS DE JUROS ---")
+    print(f"  Taxa atual do Cheque Especial: {formatar_percentual(cfg['taxa_juros_cheque'])}")
+    print(f"  Taxa atual do Empréstimo     : {formatar_percentual(cfg['taxa_juros_emprestimo'])}")
+
+    novo_cheque_txt = input("\nNova taxa do Cheque Especial em % (ex: 15 para 15%, ou Enter para manter): ").strip().replace(",", ".")
+    novo_empr_txt = input("Nova taxa do Empréstimo em % (ex: 8 para 8%, ou Enter para manter): ").strip().replace(",", ".")
+
+    if not novo_cheque_txt and not novo_empr_txt:
+        print("\nNenhuma alteração foi feita.")
+        return
+
+    try:
+        if novo_cheque_txt:
+            pct = Decimal(novo_cheque_txt)
+            if not pct.is_finite() or pct < Decimal("0") or pct > Decimal("100"):
+                print("\n[ERRO] Digite uma porcentagem entre 0 e 100. Nenhuma alteração foi salva.")
+                return
+            taxa_cheque = (pct / Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        else:
+            taxa_cheque = None
+
+        if novo_empr_txt:
+            pct = Decimal(novo_empr_txt)
+            if not pct.is_finite() or pct < Decimal("0") or pct > Decimal("100"):
+                print("\n[ERRO] Digite uma porcentagem entre 0 e 100. Nenhuma alteração foi salva.")
+                return
+            taxa_empr = (pct / Decimal("100")).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        else:
+            taxa_empr = None
+    except InvalidOperation:
+        print("\n[ERRO] Valor inválido! Digite apenas números (ex: 12 ou 5.5).")
+        return
+
+    if taxa_cheque is not None:
+        cfg["taxa_juros_cheque"] = str(taxa_cheque)
+    if taxa_empr is not None:
+        cfg["taxa_juros_emprestimo"] = str(taxa_empr)
+
+    salvar_banco(dados)
+    print("\n[OK] Taxas de juros atualizadas no banco.json!")
+    print(f"     Cheque Especial: {formatar_percentual(cfg['taxa_juros_cheque'])} | Empréstimo: {formatar_percentual(cfg['taxa_juros_emprestimo'])}")
+
+
 def admin_resetar_json():
     """Apaga todas as movimentações e volta o banco.json para o estado original."""
     confirmar = input("\nTem certeza que deseja resetar o banco.json? (s/n): ").strip().lower()
@@ -638,14 +770,15 @@ def admin_resetar_json():
 def menu_admin():
     """Painel oculto exclusivo do Admin/Gestor."""
     while True:
-        print("\n" + "*" * 64)
+        print("\n" + "*" * 66)
         print("   PAINEL SECRETO DO GESTOR / ADMIN")
-        print("*" * 64)
-        print("  1 - Listar todas as contas, saldos e dívidas")
+        print("*" * 66)
+        print("  1 - Listar contas, saldos, dívidas e taxas de juros")
         print("  2 - Desbloquear uma conta")
         print("  3 - Alterar senha / PIN de um cliente")
         print("  4 - Alterar limite de Cheque Especial de um cliente")
-        print("  5 - Resetar banco.json (voltar ao padrão inicial)")
+        print("  5 - Alterar taxas de juros (Cheque Especial / Empréstimo)")
+        print("  6 - Resetar banco.json (voltar ao padrão inicial)")
         print("  0 - Sair do modo Gestor")
 
         opcao = input("\nOpção do Gestor: ").strip()
@@ -659,6 +792,8 @@ def menu_admin():
         elif opcao == "4":
             admin_alterar_limite()
         elif opcao == "5":
+            admin_alterar_juros()
+        elif opcao == "6":
             admin_resetar_json()
         elif opcao == "0":
             print("\nSaindo do modo Gestor...")
@@ -699,9 +834,9 @@ def iniciar_app():
     carregar_banco()
 
     while True:
-        print("\n" + "=" * 64)
-        print("                BEM-VINDO AO BANCO DIGITAL")
-        print("=" * 64)
+        print("\n" + "=" * 66)
+        print("                 BEM-VINDO AO BANCO DIGITAL")
+        print("=" * 66)
         print("  1 - Entrar (CPF e Senha)")
         print("  2 - Abrir Nova Conta")
         print("  0 - Fechar Aplicativo")

@@ -1,4 +1,8 @@
 {
+  "config": {
+    "taxa_juros_cheque": "0.10",
+    "taxa_juros_emprestimo": "0.10"
+  },
   "contas": [
     {
       "numero_conta": "1001",
